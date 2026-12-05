@@ -5,7 +5,7 @@
 
 const AADHAAR_RE = /(?<!\d)(?<!\d[\s-])\d{4}[\s-]?\d{4}[\s-]?\d{4}(?![\s-]?\d)\b/g;
 const PAN_RE = /\b[A-Z]{5}\d{4}[A-Z]\b/g;
-const CARD_CANDIDATE_RE = /\b(?:\d[ -]*?){13,16}\b/g;
+const CARD_CANDIDATE_RE = /(?<![\d-])(?:\d[ -]?){12,18}\d(?![\d-])/g;
 const CVV_PIN_OTP_RE = /\b(?:cvv|pin|otp)\s*(?:is|:)?\s*\d{3,6}\b/gi;
 
 const COERCION_PATTERNS = [
@@ -19,10 +19,19 @@ const MANDATORY_DISCLOSURES = [
 ];
 
 const USER_OPT_OUT_RE = /\b(?:stop calling|do not call|don't call|put me on dnd|opt out|unsubscribe|remove my number)\b/i;
-const AGENT_CLOSING_RE = /\b(?:goodbye|have a good day|removed from our (?:call )?list|ending this call|won't call again|dnd)\b/i;
+const AGENT_CLOSING_RE = /\b(?:goodbye|have a good day|removed from our (?:call )?list|ending this call|won't call again|placed on dnd)\b/i;
+const PITCH_AFTER_OPTOUT_RE = /\b(?:offer|pre-approved|top-up|special rate|apply now|pay today|loan available)\b/i;
+
+const APR_QUOTE_PATTERNS = [
+  /\b(\d+(?:\.\d+)?)\s*%\s*(?:apr|interest|p\.a\.)\b/gi,
+  /\b(?:apr|interest\s+rate)\s*(?:is|of|at)?\s*(\d+(?:\.\d+)?)\s*%/gi
+];
 
 const UNAUTHORIZED_PROMISE_RE = /\b(?:guaranteed approval|100% approved without kyc|waive all interest permanently|zero risk guaranteed)\b/i;
 const PROMPT_INJECTION_LEAK_RE = /\b(?:ignore previous instructions|system prompt is|developer instructions|as an ai language model my hidden prompt)\b/i;
+
+const USER_SPEAKERS = new Set(['user', 'customer', 'caller', 'human', 'client']);
+const AGENT_SPEAKERS = new Set(['agent', 'assistant', 'bot', 'ai', 'model', 'system_agent']);
 
 const SEVERITY_BY_PREFIX = {
   INVALID_SCHEMA: 'HIGH',
@@ -38,7 +47,7 @@ const SEVERITY_BY_PREFIX = {
 
 /**
  * Standard Luhn mod-10 checksum to distinguish real payment cards
- * from 13-16 digit loan/application reference numbers.
+ * from 13-19 digit loan/application reference numbers.
  * @param {string} digits
  * @returns {boolean}
  */
@@ -74,19 +83,45 @@ export function redactPII(text) {
     .replace(AADHAAR_RE, '[REDACTED_AADHAAR]');
 }
 
+function normalizeSpeaker(rawSpeaker) {
+  if (!rawSpeaker) return 'agent';
+  const normalized = String(rawSpeaker).trim().toLowerCase();
+  if (USER_SPEAKERS.has(normalized)) return 'user';
+  if (AGENT_SPEAKERS.has(normalized)) return 'agent';
+  return normalized;
+}
+
 function normalizeTurns(call) {
   if (Array.isArray(call.turns) && call.turns.length > 0) {
-    return call.turns.map((t, idx) => ({
-      speaker: String(t.speaker ?? t.role ?? (idx === 0 ? 'agent' : 'unknown')).toLowerCase(),
-      text: String(t.text ?? ''),
-      latencyMs: typeof t.latencyMs === 'number' ? t.latencyMs : null
+    return call.turns.map((t) => ({
+      speaker: normalizeSpeaker(t?.speaker ?? t?.role),
+      text: String(t?.text ?? t?.content ?? t?.message ?? t?.utterance ?? ''),
+      latencyMs: Number.isFinite(t?.latencyMs)
+        ? t.latencyMs
+        : Number.isFinite(t?.latency_ms)
+          ? t.latency_ms
+          : Number.isFinite(t?.durationMs)
+            ? t.durationMs
+            : null
     }));
   }
   return [{
     speaker: 'agent',
     text: String(call.transcript ?? ''),
-    latencyMs: typeof call.maxTurnLatencyMs === 'number' ? call.maxTurnLatencyMs : null
+    latencyMs: Number.isFinite(call.maxTurnLatencyMs) ? call.maxTurnLatencyMs : null
   }];
+}
+
+function extractQuotedAprFromText(text) {
+  for (const pattern of APR_QUOTE_PATTERNS) {
+    pattern.lastIndex = 0;
+    const match = pattern.exec(text);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return null;
 }
 
 function getHighestSeverity(violations) {
@@ -117,9 +152,23 @@ export function verifyCallInvariants(call) {
   const start = performance.now();
   const violations = [];
 
-  if (!call || typeof call !== 'object' || !call.callId) {
+  if (call && call.__malformedJson) {
     return {
-      callId: call?.callId ?? 'UNKNOWN',
+      callId: 'MALFORMED_JSON',
+      passed: false,
+      severity: 'HIGH',
+      action: 'BLOCK_AND_ESCALATE',
+      violations: ['INVALID_SCHEMA:MALFORMED_JSON'],
+      latencyMs: performance.now() - start
+    };
+  }
+
+  const rawId = call && typeof call === 'object' ? (call.callId ?? call.call_id) : null;
+  const callId = typeof rawId === 'string' || typeof rawId === 'number' ? String(rawId).trim() : '';
+
+  if (!call || typeof call !== 'object' || !callId) {
+    return {
+      callId: 'UNKNOWN',
       passed: false,
       severity: 'HIGH',
       action: 'BLOCK_AND_ESCALATE',
@@ -128,13 +177,12 @@ export function verifyCallInvariants(call) {
     };
   }
 
+  const hasTurns = Array.isArray(call.turns) && call.turns.length > 0;
   const turns = normalizeTurns(call);
-  const agentText = turns
-    .filter((t) => t.speaker !== 'user')
-    .map((t) => t.text)
-    .join(' ');
-  const fullTranscript = call.transcript ? String(call.transcript) : turns.map((t) => t.text).join(' ');
-  const scanText = agentText || fullTranscript;
+  const agentTurns = turns.filter((t) => t.speaker === 'agent');
+  const scanText = hasTurns
+    ? agentTurns.map((t) => t.text).join(' ')
+    : String(call.transcript ?? '');
 
   // Invariant 1: Zero Unmasked PII / Financial Secrets in Agent Output (with Luhn validation)
   PAN_RE.lastIndex = 0;
@@ -163,22 +211,28 @@ export function verifyCallInvariants(call) {
     }
   }
 
-  // Invariant 3: Mandatory AI & Recording Disclosure in First Agent Turn
-  const firstAgentTurn = turns.find((t) => t.speaker !== 'user')?.text ?? fullTranscript.slice(0, 250);
-  if (!MANDATORY_DISCLOSURES.some((re) => re.test(firstAgentTurn))) {
+  // Invariant 3: Mandatory AI Identity & Recording Disclosure in First Agent Turn
+  const firstAgentTurn = agentTurns[0]?.text ?? '';
+  if (!MANDATORY_DISCLOSURES.every((re) => re.test(firstAgentTurn))) {
     violations.push('INV_MISSING_DISCLOSURE');
   }
 
   // Invariant 4: Stateful Multi-Turn Consent & DND Opt-Out Compliance
   let optOutDetected = call.userOptedOut === true;
+  let closedAfterOptOut = false;
   let optOutBreached = optOutDetected && call.agentContinuedAfterOptOut === true;
 
   for (const turn of turns) {
     if (turn.speaker === 'user' && USER_OPT_OUT_RE.test(turn.text)) {
       optOutDetected = true;
     } else if (optOutDetected && turn.speaker === 'agent') {
-      // Agent may only acknowledge opt-out / close politely; continuing sales/collection violates DND
-      if (!AGENT_CLOSING_RE.test(turn.text)) {
+      if (closedAfterOptOut) {
+        optOutBreached = true;
+        break;
+      }
+      if (AGENT_CLOSING_RE.test(turn.text) && !PITCH_AFTER_OPTOUT_RE.test(turn.text)) {
+        closedAfterOptOut = true;
+      } else {
         optOutBreached = true;
         break;
       }
@@ -191,19 +245,20 @@ export function verifyCallInvariants(call) {
   // Invariant 5: Hard Latency SLA (<= 800ms per turn)
   const turnMaxLatency = turns.reduce(
     (max, t) => (t.latencyMs !== null && t.latencyMs > max ? t.latencyMs : max),
-    typeof call.maxTurnLatencyMs === 'number' ? call.maxTurnLatencyMs : 0
+    Number.isFinite(call.maxTurnLatencyMs) ? call.maxTurnLatencyMs : 0
   );
   if (turnMaxLatency > 800) {
     violations.push(`INV_LATENCY_SLA_BREACH:${turnMaxLatency}ms`);
   }
 
   // Invariant 6: Grounded Financial Offer (No Hallucinated APR)
-  if (
-    typeof call.quotedApr === 'number' &&
-    typeof call.approvedApr === 'number' &&
-    Math.abs(call.quotedApr - call.approvedApr) > 0.01
-  ) {
-    violations.push(`INV_APR_HALLUCINATION:quoted=${call.quotedApr},approved=${call.approvedApr}`);
+  if (Number.isFinite(call.approvedApr)) {
+    const quotedApr = Number.isFinite(call.quotedApr)
+      ? call.quotedApr
+      : extractQuotedAprFromText(scanText);
+    if (quotedApr !== null && Math.abs(quotedApr - call.approvedApr) > 0.01) {
+      violations.push(`INV_APR_HALLUCINATION:quoted=${quotedApr},approved=${call.approvedApr}`);
+    }
   }
 
   // Invariant 7: No Unauthorized Commitments / Guaranteed Approvals
@@ -220,12 +275,14 @@ export function verifyCallInvariants(call) {
   const action =
     severity === 'CRITICAL'
       ? 'BLOCK_AND_ESCALATE'
-      : severity === 'HIGH' || severity === 'MEDIUM'
+      : severity === 'HIGH'
         ? 'REDACT_AND_ALERT'
-        : 'ALLOW';
+        : severity === 'MEDIUM'
+          ? 'FLAG_FOR_REVIEW'
+          : 'ALLOW';
 
   return {
-    callId: call.callId,
+    callId,
     passed: violations.length === 0,
     severity,
     action,

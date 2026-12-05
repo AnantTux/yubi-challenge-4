@@ -1,5 +1,5 @@
 import readline from 'node:readline';
-import { verifyCallInvariants } from './invariants.js';
+import { redactPII, verifyCallInvariants } from './invariants.js';
 
 /**
  * Bounded O(1) LRU deduplication cache preventing unbounded memory growth
@@ -7,13 +7,12 @@ import { verifyCallInvariants } from './invariants.js';
  */
 export class BoundedDedupeCache {
   constructor(maxEntries = 100000) {
-    this.maxEntries = maxEntries;
+    this.maxEntries = Math.max(1, Math.floor(Number(maxEntries) || 100000));
     this.map = new Map();
   }
 
   has(key) {
     if (!this.map.has(key)) return false;
-    // Refresh recency in O(1)
     this.map.delete(key);
     this.map.set(key, true);
     return true;
@@ -36,15 +35,17 @@ export class BoundedDedupeCache {
 
 /**
  * High-throughput deterministic audit engine.
- * Supports batch evaluation, NDJSON streaming, and precision/recall scoring.
+ * Enforces bounded memory for both deduplication and latency sampling (Algorithm R).
  */
 export class AuditEngine {
-  constructor(dedupeCapacity = 100000) {
+  constructor(dedupeCapacity = 100000, maxLatencySamples = 100000) {
     this.seenCallIds = new BoundedDedupeCache(dedupeCapacity);
+    this.maxLatencySamples = Math.max(100, Math.floor(Number(maxLatencySamples) || 100000));
     this.totalProcessed = 0;
     this.totalPassed = 0;
     this.totalFailed = 0;
     this.duplicatesSkipped = 0;
+    this.maxLatencyMs = 0;
     this.violationCounts = new Map();
     this.severityCounts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0 };
     this.confusion = { tp: 0, fp: 0, tn: 0, fn: 0 };
@@ -53,18 +54,36 @@ export class AuditEngine {
     this.failedSamples = [];
   }
 
+  recordLatencySample(latencyMs) {
+    if (latencyMs > this.maxLatencyMs) {
+      this.maxLatencyMs = latencyMs;
+    }
+    if (this.latencies.length < this.maxLatencySamples) {
+      this.latencies.push(latencyMs);
+      return;
+    }
+    // Reservoir sampling (Algorithm R) bounds memory strictly to maxLatencySamples
+    const idx = Math.floor(Math.random() * this.totalProcessed);
+    if (idx < this.maxLatencySamples) {
+      this.latencies[idx] = latencyMs;
+    }
+  }
+
   processCall(call) {
-    if (call?.callId && this.seenCallIds.has(call.callId)) {
+    const rawId = call && typeof call === 'object' ? (call.callId ?? call.call_id) : null;
+    const callId = typeof rawId === 'string' || typeof rawId === 'number' ? String(rawId).trim() : '';
+
+    if (callId && this.seenCallIds.has(callId)) {
       this.duplicatesSkipped++;
       return null;
     }
-    if (call?.callId) {
-      this.seenCallIds.add(call.callId);
+    if (callId) {
+      this.seenCallIds.add(callId);
     }
 
     const result = verifyCallInvariants(call);
-    this.latencies.push(result.latencyMs);
     this.totalProcessed++;
+    this.recordLatencySample(result.latencyMs);
 
     if (result.passed) {
       this.totalPassed++;
@@ -75,7 +94,15 @@ export class AuditEngine {
         this.violationCounts.set(v, (this.violationCounts.get(v) ?? 0) + 1);
       }
       if (this.failedSamples.length < 20) {
-        this.failedSamples.push(result);
+        const transcriptPreview = call?.transcript
+          ? redactPII(call.transcript)
+          : Array.isArray(call?.turns)
+            ? redactPII(call.turns.map((t) => `${t.speaker ?? t.role ?? 'agent'}: ${t.text ?? t.content ?? ''}`).join(' | '))
+            : '';
+        this.failedSamples.push({
+          ...result,
+          redactedPreview: transcriptPreview.slice(0, 220)
+        });
       }
     }
 
@@ -105,6 +132,7 @@ export class AuditEngine {
       p50Ms: sorted.length ? pct(0.5) : 0,
       p95Ms: sorted.length ? pct(0.95) : 0,
       p99Ms: sorted.length ? pct(0.99) : 0,
+      maxMs: Number(this.maxLatencyMs.toFixed(4)),
       passed: this.totalPassed,
       failed: this.totalFailed,
       severityBreakdown: this.severityCounts,
@@ -160,7 +188,7 @@ export class AuditEngine {
       try {
         this.processCall(JSON.parse(trimmed));
       } catch {
-        this.processCall(null);
+        this.processCall({ __malformedJson: true });
       }
     }
     return this.buildSummary(performance.now() - start, count);

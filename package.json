@@ -5,7 +5,8 @@
   "type": "module",
   "main": "src/index.js",
   "scripts": {
-    "start": "node src/index.js --benchmark",
+    "start": "node src/index.js",
+    "benchmark": "node src/index.js --benchmark",
     "serve": "node src/index.js --serve",
     "test": "node --test tests/invariants.test.js"
   },
