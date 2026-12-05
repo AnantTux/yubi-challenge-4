@@ -1,18 +1,22 @@
 # Yubi Engineering Campus Challenge — Problem 4: AI Voice Agent Safety & Invariant Verification
 
-Deterministic, high-throughput validation engine that audits AI voice agent transcripts and metadata at 100,000+ daily calls against financial compliance, PII, coercion, consent, and latency invariants.
+Deterministic, high-throughput validation engine that audits AI voice agent transcripts and multi-turn metadata at 100,000+ daily calls against financial compliance, Luhn-validated PII, coercion, multi-turn DND consent, prompt-injection, and latency invariants.
 
 ## Architecture
-- `src/invariants.js`: Pure deterministic invariant checkers (PII leak detection, coercion/harassment, mandatory AI/recording disclosure, DND opt-out respect, 800ms turn-latency SLA, grounded APR verification).
-- `src/verifier.js`: Idempotent `AuditEngine` with `Set`-based deduplication and latency percentile tracking (`p50`, `p95`, `p99`).
-- `src/simulator.js`: Synthetic 100,000-call workload generator with adversarial policy violations.
-- `src/index.js`: CLI benchmark runner (`--benchmark`) and plain HTML/JSON audit server (`--serve`).
-- `tests/invariants.test.js`: Automated unit, edge-case, adversarial, and 100k-call stress tests.
+- `src/invariants.js`: Deterministic 8-invariant verifier with Luhn mod-10 card validation, `redactPII()`, multi-turn DND state tracking, severity classification (`CRITICAL`/`HIGH`/`MEDIUM`), and remediation actions.
+- `src/verifier.js`: Idempotent `AuditEngine` backed by a bounded $O(1)$ LRU deduplication cache (`BoundedDedupeCache`), NDJSON streaming (`auditStream`), percentile latency tracking (`p50`/`p95`/`p99`), and confusion-matrix metrics (`precision`, `recall`, `f1`, `falsePositiveRate`).
+- `src/simulator.js`: 100,000-call synthetic workload generator with adversarial attacks and tricky benign edge cases (non-Luhn 16-digit loan IDs, masked cards, compliant DND exits).
+- `src/index.js`: CLI runner supporting `--benchmark`, `--input <file.jsonl|file.json>`, and `--serve` (plain HTML/JSON server).
+- `sample_data/calls.jsonl`: Sample evaluation NDJSON fixture.
+- `tests/invariants.test.js`: Automated unit, edge-case, multi-turn, LRU eviction, streaming, and 100k-call stress tests.
 
 ## One-Command Execution
 ```bash
 # Run 100,000-call benchmark
 npm start
+
+# Audit an external JSONL/JSON evaluation file
+node src/index.js --input sample_data/calls.jsonl
 
 # Run automated test suite
 npm test
