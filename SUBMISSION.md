@@ -2,7 +2,7 @@
 **Candidate Name:** Anant Kaurav  
 **Institution & Roll Identifier:** Vellore Institute of Technology, Bhopal | 23BCE11055  
 **GitHub Repository Link:** https://github.com/AnantTux/yubi-challenge-4  
-**Target Commit Hash:** Submitted on google form (`master` HEAD)  
+**Target Commit Hash:** `57148e2f0ae91addad12faf235b902604c4da1c1`  
 
 ## 1. Problem Definition
 Autonomous AI voice agents handling 100,000+ daily financial calls risk regulatory violations, unmasked PII leaks, coercive debt-collection language, ignored multi-turn DND opt-outs, latency SLA breaches, hallucinated APRs, unauthorized commitments, and prompt-injection leakage. We need a deterministic, strictly bounded-memory verification engine that audits every call against non-negotiable safety invariants.
